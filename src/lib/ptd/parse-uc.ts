@@ -91,27 +91,52 @@ export function parseUCText(rawInput: string): ParsedUC {
   };
 }
 
-export function buildPTDFromParsed(parsed: ParsedUC, opts: { docente: string; blockHours: 2 | 3 | 4; turma?: string; dataInicio?: string; dataFim?: string }): PTD {
+export function buildPTDFromParsed(
+  parsed: ParsedUC,
+  opts: { docente: string; blockHours: 2 | 3 | 4; turma?: string; dataInicio?: string; dataFim?: string }
+): PTD {
   const { docente, blockHours, turma, dataInicio, dataFim } = opts;
   const total = parsed.cargaHorariaTotal || blockHours * 12;
   const count = Math.ceil(total / blockHours);
+  const indicadoresIds = parsed.indicadores.map((x) => x.id);
+  const indicadoresTexto = parsed.indicadores.map((x) => x.description).join("; ") || "os indicadores da UC";
+  const recursos = ["Computador/tablet com internet", "Quadro ou projetor", "Material didático da UC"];
+  const ksa = {
+    conhecimentos: parsed.conhecimentos,
+    habilidades: parsed.habilidades,
+    atitudesValores: parsed.atitudesValores,
+  };
+  const ksaTexto = [
+    parsed.conhecimentos.length ? `Conhecimentos: ${parsed.conhecimentos.join(", ")}` : "",
+    parsed.habilidades.length ? `Habilidades: ${parsed.habilidades.join(", ")}` : "",
+    parsed.atitudesValores.length ? `Atitudes e valores: ${parsed.atitudesValores.join(", ")}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
   const lessonPlans: LessonPlan[] = [];
   let remaining = total;
   for (let i = 1; i <= count; i++) {
     const h = Math.min(blockHours, remaining);
     remaining -= h;
+    const foco = parsed.indicadores[(i - 1) % Math.max(parsed.indicadores.length, 1)];
     lessonPlans.push({
       id: `aula-${i}`,
       sequencia: i,
       cargaHoraria: h,
-      recursosDidaticos: [],
-      ksa: {
-        conhecimentos: parsed.conhecimentos,
-        habilidades: parsed.habilidades,
-        atitudesValores: parsed.atitudesValores,
-      },
-      planejamento: "",
-      indicadoresIds: parsed.indicadores.map((x) => x.id),
+      ambientePedagogico: "Laboratório de informática",
+      formaExecucao: "Presencial",
+      situationId: "sa-1",
+      tituloAtividade: `Aula ${i} - ${parsed.nome}`,
+      recursosDidaticos: recursos,
+      ksa,
+      planejamento:
+        `Conteúdo: ${parsed.conhecimentos.join(", ") || parsed.objetivo}\n` +
+        `Atividades e estratégias: contextualizar situações reais de trabalho; demonstrar o procedimento; ` +
+        `orientar prática individual e em dupla; socializar resultados e registrar evidências.\n` +
+        `Foco da aula: ${foco ? foco.description : indicadoresTexto}.\n` +
+        `K/S/A trabalhados:\n${ksaTexto || "Extraídos da UC."}`.trim(),
+      indicadoresIds,
     });
   }
 
@@ -120,18 +145,20 @@ export function buildPTDFromParsed(parsed: ParsedUC, opts: { docente: string; bl
       id: "av-final",
       type: "final",
       procedimento: "Atividade Prática",
-      descricao: "",
-      indicadoresIds: parsed.indicadores.map((x) => x.id),
+      descricao: `Avaliação final prática para verificar a consecução dos indicadores: ${indicadoresTexto}. O instrutor deve observar a aplicação dos conhecimentos, habilidades e atitudes em uma situação-problema representativa da UC.`,
+      indicadoresIds,
       aulaReferencia: lessonPlans.length,
       formaExecucao: "Presencial",
+      situationId: "sa-1",
     },
     {
       id: "av-recuperacao",
       type: "recuperacao",
       procedimento: "Atividade Prática (recuperação)",
-      descricao: "",
-      indicadoresIds: parsed.indicadores.map((x) => x.id),
+      descricao: `Atividade de recuperação com nova mediação e reforço orientado dos indicadores não demonstrados: ${indicadoresTexto}. Registrar evidências e resultado final.`,
+      indicadoresIds,
       formaExecucao: "Presencial",
+      situationId: "sa-1",
     },
   ];
 
@@ -154,33 +181,35 @@ export function buildPTDFromParsed(parsed: ParsedUC, opts: { docente: string; bl
       cargaHorariaTotal: total,
       minutosHoraAula: 60,
       quantidadeAulas: count,
+      caracteristica: "Desenvolve Competência",
+      modalidade: "Presencial",
+      planoExecucao: "Presencial",
       indicadores: parsed.indicadores,
-      baseKSA: {
-        conhecimentos: parsed.conhecimentos,
-        habilidades: parsed.habilidades,
-        atitudesValores: parsed.atitudesValores,
-      },
+      baseKSA: ksa,
     },
-    contribuicaoProjetoIntegrador: { descricao: "" },
+    contribuicaoProjetoIntegrador: {
+      descricao: `A UC ${parsed.nome} contribui para o Projeto Integrador ao aplicar ${parsed.objetivo.charAt(0).toLowerCase() + parsed.objetivo.slice(1)} em situações reais de trabalho, articulando: ${indicadoresTexto}.`,
+    },
     situations: [
       {
         id: "sa-1",
         titulo: `Situação-problema: ${parsed.nome}`,
         cargaHoraria: total,
         formaExecucao: "Presencial",
-        planejamento: "",
-        descricao: "",
-        recursosDidaticos: [],
-        indicadoresIds: parsed.indicadores.map((x) => x.id),
-        ksa: {
-          conhecimentos: parsed.conhecimentos,
-          habilidades: parsed.habilidades,
-          atitudesValores: parsed.atitudesValores,
-        },
+        planejamento:
+          `Contextualização: ${parsed.objetivo}\n` +
+          `Desafio: resolver uma situação-problema típica da área, identificando necessidades, recursos e critérios de qualidade.\n` +
+          `Reflexão: comparar procedimentos, discutir erros e retomar os indicadores ${indicadoresTexto}.\n` +
+          `Ação: executar a atividade prática e registrar evidências.\n` +
+          `K/S/A da situação:\n${ksaTexto || "Extraídos da UC."}`.trim(),
+        descricao: `Situação de Aprendizagem de ${total}h voltada a ${parsed.nome}. Os conhecimentos, habilidades e atitudes da UC são trabalhados de forma integrada e repetidos em todas as aulas. ${parsed.orientacoesPedagogicas || ""}`.trim(),
+        recursosDidaticos: recursos,
+        indicadoresIds,
+        ksa,
       },
     ],
     lessonPlans,
     assessments,
-    meta: { generatedAt: now, notes: ["Rascunho gerado localmente a partir do texto da UC. Use 'Gerar com IA' para completar o PTD."] },
+    meta: { generatedAt: now, notes: ["Rascunho gerado localmente a partir do texto da UC. Revise e complete antes de exportar."] },
   };
 }

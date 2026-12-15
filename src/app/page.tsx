@@ -244,9 +244,10 @@ export default function Home() {
       const used = data?.modelUsed ? ` Modelo usado: ${data.modelUsed}.` : "";
       const attempts =
         Array.isArray(data?.attemptedModels) && data.attemptedModels.length > 1
-          ? ` Fallback automático: ${data.attemptedModels.join(" -> ")}.`
+          ? ` Tentativas: ${data.attemptedModels.join(" -> ")}.`
           : "";
-      setInfo(`PTD gerado. Revise os campos antes de exportar/copiar para o SIG.${used}${attempts}`);
+      const warning = data?.warning ? ` ${data.warning}` : "";
+      setInfo(`PTD pronto. Revise os campos antes de exportar/copiar para o SIG.${used}${attempts}${warning}`);
     } catch (e: any) {
       setError(e.message || "Erro ao gerar PTD.");
     } finally {

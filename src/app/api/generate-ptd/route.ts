@@ -1,8 +1,69 @@
 import { NextRequest, NextResponse } from "next/server";
 import { buildSystemPrompt, buildUserPrompt } from "@/lib/ai/prompt";
-import { generatePTDWithAI, type Provider } from "@/lib/ai/providers";
-import { parseUCText } from "@/lib/ptd/parse-uc";
+import { generatePTDWithAI, isTransientProviderFailure, type Provider } from "@/lib/ai/providers";
+import { buildPTDFromParsed, parseUCText, type ParsedUC } from "@/lib/ptd/parse-uc";
 import { validatePTDBusinessRules } from "@/lib/ptd/schema";
+import type { PTD } from "@/types/ptd";
+
+type Overrides = {
+  docente?: string;
+  turma?: string;
+  dataInicio?: string;
+  dataFim?: string;
+  ambiente?: string;
+  modalidade?: string;
+};
+
+function applyOverrides(ptd: PTD, o: Overrides) {
+  if (o.docente) ptd.identification.docente = o.docente;
+  if (o.turma) ptd.identification.turmaNome = o.turma;
+  if (o.dataInicio) ptd.identification.dataInicio = o.dataInicio;
+  if (o.dataFim) ptd.identification.dataFim = o.dataFim;
+  if (o.ambiente) {
+    ptd.lessonPlans = ptd.lessonPlans.map((l) => ({
+      ...l,
+      ambientePedagogico: l.ambientePedagogico || o.ambiente,
+    }));
+  }
+  if (o.modalidade) {
+    ptd.uc.modalidade = o.modalidade;
+    ptd.uc.planoExecucao = o.modalidade;
+    ptd.situations = ptd.situations.map((s) => ({ ...s, formaExecucao: s.formaExecucao || o.modalidade }));
+    ptd.lessonPlans = ptd.lessonPlans.map((l) => ({ ...l, formaExecucao: l.formaExecucao || o.modalidade }));
+    ptd.assessments = ptd.assessments.map((a) => ({ ...a, formaExecucao: a.formaExecucao || o.modalidade }));
+  }
+  return ptd;
+}
+
+function buildFallbackPTD(
+  parsed: ParsedUC,
+  provider: Provider,
+  blockHours: 2 | 3 | 4,
+  attemptedModels: string[],
+  o: Overrides
+): PTD {
+  const ptd = buildPTDFromParsed(parsed, {
+    docente: o.docente || "",
+    blockHours,
+    turma: o.turma,
+    dataInicio: o.dataInicio,
+    dataFim: o.dataFim,
+  });
+  applyOverrides(ptd, o);
+  ptd.meta = {
+    ...(ptd.meta || {}),
+    provider,
+    model: attemptedModels[attemptedModels.length - 1],
+    promptVersion: "v1-fallback-local",
+    generatedAt: new Date().toISOString(),
+    notes: [
+      ...(ptd.meta?.notes || []),
+      `A IA não respondeu a tempo ou ficou indisponível. Tentativas: ${attemptedModels.join(" -> ") || "nenhuma"}.`,
+      "Rascunho local gerado para não bloquear o planejamento. Revise e complete os textos antes de copiar/exportar.",
+    ],
+  };
+  return ptd;
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -54,27 +115,44 @@ export async function POST(req: NextRequest) {
       parsed,
     });
 
-    const generation = await generatePTDWithAI({
-      provider: provider as Provider,
-      apiKey: apiKey.trim(),
-      model: typeof model === "string" && model.trim() ? model.trim() : undefined,
-      prompt,
-      system,
-    });
+    const overrides: Overrides = { docente, turma, dataInicio, dataFim, ambiente, modalidade };
+
+    let generation;
+    try {
+      generation = await generatePTDWithAI({
+        provider: provider as Provider,
+        apiKey: apiKey.trim(),
+        model: typeof model === "string" && model.trim() ? model.trim() : undefined,
+        prompt,
+        system,
+      });
+    } catch (err: any) {
+      console.error("[generate-ptd] IA falhou:", err?.message || err);
+      if (!isTransientProviderFailure(err)) throw err;
+
+      // Indisponibilidade/timeout: devolve um rascunho estruturado em vez de travar o instrutor.
+      const attemptedModels: string[] = Array.isArray(err?.attemptedModels) ? err.attemptedModels : [];
+      const ptd = buildFallbackPTD(parsed, provider as Provider, bh, attemptedModels, overrides);
+      const validation = validatePTDBusinessRules(ptd);
+      return NextResponse.json({
+        ok: true,
+        ptd,
+        parsed,
+        validation,
+        modelUsed: null,
+        attemptedModels,
+        usedFallback: true,
+        warning:
+          "A IA não respondeu a tempo ou ficou indisponível. Geramos um rascunho local estruturado; revise e complete os textos antes de usar no SIG.",
+        providerError: err?.message || "Falha transitória no provedor.",
+      });
+    }
+
     const { ptd, modelUsed, attempts, attemptedModels } = generation;
 
     // Regras determinísticas do sistema (autoridade final)
     ptd.blockHours = bh;
-    if (docente) ptd.identification.docente = docente;
-    if (turma) ptd.identification.turmaNome = turma;
-    if (dataInicio) ptd.identification.dataInicio = dataInicio;
-    if (dataFim) ptd.identification.dataFim = dataFim;
-    if (ambiente) {
-      ptd.lessonPlans = ptd.lessonPlans.map((l) => ({
-        ...l,
-        ambientePedagogico: l.ambientePedagogico || ambiente,
-      }));
-    }
+    applyOverrides(ptd as PTD, overrides);
     ptd.meta = {
       ...(ptd.meta || {}),
       provider: provider as Provider,
@@ -83,7 +161,9 @@ export async function POST(req: NextRequest) {
       generatedAt: new Date().toISOString(),
       notes: [
         ...((ptd.meta?.notes as string[] | undefined) || []),
-        attempts > 1 ? `Fallback autom?tico de modelo Gemini. Tentativas: ${attemptedModels.join(" -> ")}` : `Modelo usado: ${modelUsed}`,
+        attempts > 1
+          ? `Fallback automático de modelo. Tentativas: ${attemptedModels.join(" -> ")}`
+          : `Modelo usado: ${modelUsed}`,
       ],
     };
 
@@ -91,10 +171,12 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({ ok: true, ptd, parsed, validation, modelUsed, attemptedModels });
   } catch (err: any) {
+    console.error("[generate-ptd] falha:", err?.message || err);
     const message = err?.message || "Erro ao gerar PTD.";
+    const status = err?.status && typeof err.status === "number" ? err.status : 500;
     const details = Array.isArray(err?.issues)
       ? err.issues.slice(0, 6).map((i: any) => ({ path: i.path, message: i.message }))
       : undefined;
-    return NextResponse.json({ error: message, details }, { status: 500 });
+    return NextResponse.json({ error: message, details }, { status });
   }
 }

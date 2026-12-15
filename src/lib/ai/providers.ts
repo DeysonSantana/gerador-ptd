@@ -18,18 +18,23 @@ const DEFAULT_MODELS: Record<Provider, string> = {
 };
 
 // Ordem de fallback para Gemini (modelos de texto/JSON). O modelo solicitado vem primeiro.
+// Preferir modelos leves e estáveis (flash-lite) para evitar timeouts em contas novas.
 const GEMINI_FALLBACK_MODELS = [
   "gemini-3.5-flash-lite",
+  "gemini-flash-lite-latest",
+  "gemini-3.1-flash-lite",
   "gemini-3.5-flash",
   "gemini-flash-latest",
-  "gemini-flash-lite-latest",
-  "gemini-3.8-flash",
-  "gemini-3.7-flash",
   "gemini-3.6-flash",
-  "gemini-3-flash-preview",
-  "gemini-2.5-flash-lite",
+  "gemini-3.7-flash",
+  "gemini-3.8-flash",
+  "gemini-3.1-pro-preview",
   "gemini-pro-latest",
 ];
+
+// Limite de tentativas para não transformar uma indisponibilidade em vários minutos de espera.
+const AI_TIMEOUT_MS = 25000;
+const MAX_GEMINI_ATTEMPTS = 3;
 
 class ProviderHttpError extends Error {
   status: number;
@@ -40,7 +45,7 @@ class ProviderHttpError extends Error {
   }
 }
 
-async function fetchWithTimeout(url: string, options: RequestInit, timeoutMs = 90000) {
+async function fetchWithTimeout(url: string, options: RequestInit, timeoutMs = AI_TIMEOUT_MS) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -92,7 +97,7 @@ function shouldFallbackGeminiModel(err: unknown): boolean {
     status === 500 ||
     status === 503 ||
     status === 504 ||
-    /high demand|temporarily|try again later|unavailable|overloaded|resource has been exhausted|resource_exhausted|rate limit|quota|too many requests|not found|not supported|no longer available|is not found/.test(
+    /high demand|temporarily|try again later|unavailable|overloaded|resource has been exhausted|resource_exhausted|rate limit|quota|too many requests|not found|not supported|no longer available|is not found|tempo esgotado|timeout|abort/.test(
       message
     )
   );
@@ -129,7 +134,7 @@ async function callOpenAI(input: GenerateInput): Promise<string> {
         ],
       }),
     },
-    90000
+    AI_TIMEOUT_MS
   );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ProviderHttpError(data?.error?.message || `OpenAI erro ${res.status}`, res.status);
@@ -155,7 +160,7 @@ async function callAnthropic(input: GenerateInput): Promise<string> {
         messages: [{ role: "user", content: input.prompt }],
       }),
     },
-    90000
+    AI_TIMEOUT_MS
   );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ProviderHttpError(data?.error?.message || `Anthropic erro ${res.status}`, res.status);
@@ -180,7 +185,7 @@ async function callGemini(input: GenerateInput): Promise<string> {
         },
       }),
     },
-    90000
+    AI_TIMEOUT_MS
   );
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new ProviderHttpError(data?.error?.message || `Gemini erro ${res.status}`, res.status);
@@ -195,10 +200,11 @@ export async function generatePTDWithAI(input: GenerateInput) {
     gemini: callGemini,
   };
 
-  const candidates =
+  const allCandidates =
     input.provider === "gemini"
       ? buildGeminiModelCandidates(input.model)
       : [input.model || DEFAULT_MODELS[input.provider]];
+  const candidates = allCandidates.slice(0, input.provider === "gemini" ? MAX_GEMINI_ATTEMPTS : 1);
 
   let lastErr: unknown;
   const attempted: string[] = [];
@@ -231,7 +237,14 @@ export async function generatePTDWithAI(input: GenerateInput) {
     }
   }
 
-  throw lastErr || new Error("Falha ao gerar PTD.");
+  const finalErr: any = lastErr || new Error("Falha ao gerar PTD.");
+  finalErr.attemptedModels = attempted;
+  throw finalErr;
+}
+
+/** Erros transitórios: vale usar rascunho local ou tentar novamente. */
+export function isTransientProviderFailure(err: unknown): boolean {
+  return shouldFallbackGeminiModel(err);
 }
 
 export function getDefaultModel(provider: Provider) {
